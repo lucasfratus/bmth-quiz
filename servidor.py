@@ -8,6 +8,7 @@ from pathlib import Path
 from concurrent import futures
 from contextlib import closing
 from datetime import datetime
+import random
 
 
 log = logging.getLogger("servidor")
@@ -16,7 +17,6 @@ import grpc
 
 import quiz_pb2 as pb
 import quiz_pb2_grpc as pb_grpc
-
 
 
 NIVEIS_DA_PARTIDA = [
@@ -28,7 +28,6 @@ NIVEIS_DA_PARTIDA = [
 TOTAL_PERGUNTAS = len(NIVEIS_DA_PARTIDA)
  
 PONTOS_BASE = {"Fácil": 50, "Médio": 100, "Difícil": 300, "Final": 1000}
-
 
 JANELA_DE_BONUS = 60
 FATOR_BONUS = {"Fácil": 1, "Médio": 1.5, "Difícil": 2, "Final": 10}
@@ -56,7 +55,6 @@ AJUDAS = [
     (pb.PULO, "Pulo", "Troca por outra pergunta do mesmo nível", "usou_pulo"),
     (pb.PASSE_LIVRE, "Passe livre", "Acerta esta pergunta, sem bônus de tempo", "usou_passe"),
 ]
-
 
 SQL_RANKING = """
     SELECT j.nickname, g.pontuacao, g.finalizado_em
@@ -92,7 +90,6 @@ def agora_ms() -> int:
  
  
 class ErroRpc(Exception):
- 
     def __init__(self, codigo: grpc.StatusCode, mensagem: str):
         super().__init__(mensagem)
         self.codigo, self.mensagem = codigo, mensagem
@@ -129,13 +126,17 @@ class ServidorQuiz(pb_grpc.QuizServicer):
         conexao = sqlite3.connect(self.caminho_banco, timeout=5, isolation_level=None)
         conexao.row_factory = sqlite3.Row
         conexao.execute("PRAGMA foreign_keys = ON")
+
         return conexao
 
 
     def ListarRanking(self, request, context):
         inicio = time.perf_counter()
         try:
-            limite = request.limite if 0 < request.limite <= 100 else 10
+            if 0 < request.limite <= 100:
+                limite = request.limite
+            else:
+                limite = 10
             with closing(self.conectar()) as conexao:
                 linhas = conexao.execute(SQL_RANKING, (limite,)).fetchall()
             entradas = []
@@ -150,6 +151,7 @@ class ServidorQuiz(pb_grpc.QuizServicer):
         except Exception as erro:
             abortar_com_erro(context, "ListarRanking", request, erro)
         registrar_sucesso("ListarRanking", request, inicio)
+
         return resposta
 
  
@@ -176,7 +178,9 @@ class ServidorQuiz(pb_grpc.QuizServicer):
                 resposta = self.estado(conexao, jogo_id)
         except Exception as erro:
             abortar_com_erro(context, "IniciarPartida", request, erro)
+
         registrar_sucesso("IniciarPartida", request, inicio)
+
         return resposta
 
  
@@ -188,15 +192,210 @@ class ServidorQuiz(pb_grpc.QuizServicer):
         except Exception as erro:
             abortar_com_erro(context, "ObterEstado", request, erro)
         registrar_sucesso("ObterEstado", request, inicio)
+
         return resposta
 
  
     def Responder(self, request, context):
-        context.abort(grpc.StatusCode.UNIMPLEMENTED, "Entrega Final.")
+        inicio = time.perf_counter()
+        try:
+            letra = request.letra.strip().upper()
+            if letra not in ["A", "B", "C", "D"]:
+                raise ErroRpc(grpc.StatusCode.INVALID_ARGUMENT, "Escolha a alternativa A, B, C ou D.")
+            with closing(self.conectar()) as conexao:
+                resposta = self.responder(conexao, request.id_partida, letra)
+        except Exception as erro:
+            abortar_com_erro(context, "Responder", request, erro)
+        registrar_sucesso("Responder", request, inicio)
+        return resposta
 
  
     def UsarAjuda(self, request, context):
-        context.abort(grpc.StatusCode.UNIMPLEMENTED, "Entrega Final.")
+        inicio = time.perf_counter()
+        try:
+            if request.ajuda not in [pb.MEIO_A_MEIO, pb.PULO, pb.PASSE_LIVRE]:
+                raise ErroRpc(grpc.StatusCode.INVALID_ARGUMENT, "Ajuda desconhecida.")
+            with closing(self.conectar()) as conexao:
+                resposta = self.usar_ajuda(conexao, request.id_partida, request.ajuda)
+        except Exception as erro:
+            abortar_com_erro(context, "UsarAjuda", request, erro)
+
+        registrar_sucesso("UsarAjuda", request, inicio)
+
+        return resposta
+
+
+    def abrir_pergunta_atual(self, conexao: sqlite3.Connection, jogo_id: int):
+        """devolve (jogo, nivel, pergunta atual) dentro de uma transação já aberta."""
+        if jogo_id <= 0:
+            raise ErroRpc(grpc.StatusCode.NOT_FOUND, "Informe o id da partida.")
+        
+        jogo = conexao.execute(SQL_JOGO, (jogo_id,)).fetchone()
+
+        if jogo is None:
+            raise ErroRpc(grpc.StatusCode.NOT_FOUND, "Essa partida não existe. Comece um novo jogo.")
+        
+        if jogo["status"] != "andamento":
+            raise ErroRpc(grpc.StatusCode.FAILED_PRECONDITION, "Essa partida já terminou.")
+        
+        nivel = NIVEIS_DA_PARTIDA[jogo["ordem_atual"] - 1]
+
+        atual = conexao.execute(SQL_PERGUNTA_ATUAL, (jogo_id, jogo["ordem_atual"])).fetchone()
+
+        if atual is None:
+            raise ErroRpc(grpc.StatusCode.FAILED_PRECONDITION, "A pergunta ainda não foi exibida.")
+        
+        return jogo, nivel, atual
+
+
+    def responder(self, conexao: sqlite3.Connection, jogo_id: int, letra: str) -> pb.ResultadoResposta:
+        conexao.execute("BEGIN IMMEDIATE")
+        jogo, nivel, atual = self.abrir_pergunta_atual(conexao, jogo_id)
+        ordem = jogo["ordem_atual"]
+ 
+        linha_meio = conexao.execute(
+            "SELECT eliminadas FROM acao WHERE jogo_id = ? AND tipo = 'meio_a_meio' AND pergunta_id = ?",
+            (jogo_id, atual["id"]),
+        ).fetchone()
+
+        if linha_meio is not None and letra in linha_meio["eliminadas"].split(","):
+            raise ErroRpc(grpc.StatusCode.INVALID_ARGUMENT, "Essa alternativa foi eliminada pelo meio a meio.")
+ 
+        agora = agora_ms()
+        segundos = max(0, agora - atual["exibida_em"]) / 1000
+        correta = letra == atual["alt_correta"]
+ 
+        bonus = 0
+        pontos = 0
+        pontuacao = jogo["pontuacao"]
+        status = "andamento"
+        nova_ordem = ordem
+        finalizado_em = None
+
+        if correta:
+            bonus = bonus_maximo(nivel, segundos)
+            pontos = PONTOS_BASE[nivel] + bonus
+            pontuacao = pontuacao + pontos
+            if ordem == TOTAL_PERGUNTAS:
+                status = "vitoria"
+                finalizado_em = agora
+            else:
+                nova_ordem = ordem + 1
+
+        else:
+            # erro encerra o jogo e a pontuação fica a da pergunta anterior
+            status = "derrota"
+            finalizado_em = agora
+ 
+        conexao.execute(
+            "INSERT INTO acao (jogo_id, ordem, pergunta_id, tipo, alternativa, acertou, pontos, criado_em)"
+            " VALUES (?, ?, ?, 'resposta', ?, ?, ?, ?)",
+            (jogo_id, ordem, atual["id"], letra, 1 if correta else 0, pontos, agora),
+        )
+
+        conexao.execute(
+            "UPDATE jogo SET status = ?, ordem_atual = ?, pontuacao = ?, finalizado_em = ? WHERE id = ?",
+            (status, nova_ordem, pontuacao, finalizado_em, jogo_id),
+        )
+ 
+        posicao = 0
+        if status == "vitoria":
+            melhores = conexao.execute(
+                "SELECT COUNT(*) FROM jogo WHERE status = 'vitoria'"
+                " AND (pontuacao > ? OR (pontuacao = ? AND finalizado_em < ?))",
+                (pontuacao, pontuacao, finalizado_em),
+            ).fetchone()[0]
+
+            if melhores < 10:
+                posicao = melhores + 1
+
+        conexao.execute("COMMIT")
+ 
+        letra_certa = atual["alt_correta"]
+        return pb.ResultadoResposta(
+            correta=correta,
+            letra_alt_escolhida=letra,
+            texto_alt_escolhida=atual["alt_" + letra.lower()],
+            letra_alt_correta=letra_certa,
+            texto_alt_correta=atual["alt_" + letra_certa.lower()],
+            pontos_ganhos=pontos,
+            bonus=bonus,
+            pontuacao=pontuacao,
+            status=STATUS_DO_BANCO[status],
+            nivel=nivel,
+            ordem=ordem,
+            total=TOTAL_PERGUNTAS,
+            enunciado=atual["enunciado"],
+            posicao_ranking=posicao,
+        )
+ 
+ 
+    def usar_ajuda(self, conexao: sqlite3.Connection, jogo_id: int, tipo: int) -> pb.ResultadoAjuda:
+        conexao.execute("BEGIN IMMEDIATE")
+        jogo, nivel, atual = self.abrir_pergunta_atual(conexao, jogo_id)
+        ordem = jogo["ordem_atual"]
+ 
+        for tipo_ajuda, nome, descricao, coluna in AJUDAS:
+            if tipo_ajuda == tipo and jogo[coluna]:
+                raise ErroRpc(grpc.StatusCode.FAILED_PRECONDITION, f"A ajuda “{nome}” já foi usada.")
+            
+        if tipo == pb.PASSE_LIVRE and nivel == "Final":
+            raise ErroRpc(grpc.StatusCode.FAILED_PRECONDITION, "O passe livre não vale na pergunta final.")
+ 
+        agora = agora_ms()
+        resultado = pb.ResultadoAjuda(tipo=tipo, ordem=ordem, total=TOTAL_PERGUNTAS, nivel=nivel, pontuacao=jogo["pontuacao"])
+ 
+        if tipo == pb.MEIO_A_MEIO:
+            erradas = []
+            for letra in ["A", "B", "C", "D"]:
+                if letra != atual["alt_correta"]:
+                    erradas.append(letra)
+            sorteadas = sorted(random.sample(erradas, 2))
+            conexao.execute(
+                "INSERT INTO acao (jogo_id, ordem, pergunta_id, tipo, eliminadas, criado_em)"
+                " VALUES (?, ?, ?, 'meio_a_meio', ?, ?)",
+                (jogo_id, ordem, atual["id"], ",".join(sorteadas), agora),
+            )
+            conexao.execute("UPDATE jogo SET usou_meio = 1 WHERE id = ?", (jogo_id,))
+            resultado.eliminadas.extend(sorteadas)
+ 
+        elif tipo == pb.PULO:
+            nova = conexao.execute(SQL_SORTEAR, (NIVEL_PARA_BANCO[nivel], jogo_id)).fetchone()
+            if nova is None:
+                raise ErroRpc(grpc.StatusCode.FAILED_PRECONDITION,
+                              f"Não há outra pergunta do nível {nivel} para trocar.")
+            conexao.execute(
+                "INSERT INTO acao (jogo_id, ordem, pergunta_id, tipo, criado_em) VALUES (?, ?, ?, 'pulo', ?)",
+                (jogo_id, ordem, atual["id"], agora),
+            )
+            # a nova exibição vira a pergunta atual e o relógio recomeça
+            conexao.execute(
+                "INSERT INTO acao (jogo_id, ordem, pergunta_id, tipo, criado_em) VALUES (?, ?, ?, 'exibicao', ?)",
+                (jogo_id, ordem, nova["id"], agora),
+            )
+            conexao.execute("UPDATE jogo SET usou_pulo = 1 WHERE id = ?", (jogo_id,))
+            resultado.enunciado_pulado = atual["enunciado"]
+ 
+        else:
+            pontos = PONTOS_BASE[nivel]
+            pontuacao = jogo["pontuacao"] + pontos
+            conexao.execute(
+                "INSERT INTO acao (jogo_id, ordem, pergunta_id, tipo, pontos, criado_em)"
+                " VALUES (?, ?, ?, 'passe_livre', ?, ?)",
+                (jogo_id, ordem, atual["id"], pontos, agora),
+            )
+            conexao.execute(
+                "UPDATE jogo SET usou_passe = 1, pontuacao = ?, ordem_atual = ? WHERE id = ?",
+                (pontuacao, ordem + 1, jogo_id),
+            )
+            letra_certa = atual["alt_correta"]
+            resultado.letra_alt_correta = letra_certa
+            resultado.texto_alt_correta = atual["alt_" + letra_certa.lower()]
+            resultado.pontos_ganhos = pontos
+            resultado.pontuacao = pontuacao
+ 
+        conexao.execute("COMMIT")
+        return resultado
 
 
     def estado(self, conexao: sqlite3.Connection, jogo_id: int) -> pb.EstadoPartida:

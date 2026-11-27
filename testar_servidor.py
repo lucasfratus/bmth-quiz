@@ -73,14 +73,16 @@ def main() -> int:
          pb.PartidaRequest(id_partida=999_999), grpc.StatusCode.NOT_FOUND),
         ("id não informado (0)", stub.ObterEstado,
          pb.PartidaRequest(), grpc.StatusCode.NOT_FOUND),
-        ("Responder", stub.Responder,
-         pb.ResponderRequest(id_partida=e.id_partida, letra="A"), grpc.StatusCode.UNIMPLEMENTED),
+        ("Responder com letra inválida", stub.Responder,
+         pb.ResponderRequest(id_partida=e.id_partida, letra="Z"), grpc.StatusCode.INVALID_ARGUMENT),
+        ("Ajuda inválida", stub.UsarAjuda,
+         pb.UsarAjudaRequest(id_partida=e.id_partida), grpc.StatusCode.INVALID_ARGUMENT),
     ]
     for descricao, funcao, pedido, codigo in testes_de_erro:
         if chamar(descricao, funcao, pedido, espera_erro=codigo) is False:
             falhas += 1
 
-    print(r"OK" if not falhas else f"\n{falhas} FALHA(S)")
+    print("\nTUDO OK" if not falhas else f"\n{falhas} FALHA(S)")
     return 1 if falhas else 0
 
 
