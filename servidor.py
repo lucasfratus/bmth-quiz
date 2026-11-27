@@ -67,7 +67,8 @@ SQL_RANKING = """
 SQL_JOGO = """
     SELECT g.*, j.nickname FROM jogo g JOIN jogador j ON j.id = g.jogador_id WHERE g.id = ?
 """
- 
+
+# A pergunta atual é a exibição mais recente.
 SQL_PERGUNTA_ATUAL = """
     SELECT p.*, a.criado_em AS exibida_em
     FROM acao a JOIN pergunta p ON p.id = a.pergunta_id
@@ -75,7 +76,8 @@ SQL_PERGUNTA_ATUAL = """
     ORDER BY a.id DESC
     LIMIT 1
 """
- 
+
+# Sorteia uma pergunta do nível que ainda não apareceu nesta partida.
 SQL_SORTEAR = """
     SELECT id FROM pergunta
     WHERE nivel = ?
@@ -99,22 +101,27 @@ def resumir_request(request) -> str:
     request = str(request).replace("\n", " ").strip()
     if request == "":
         request = "(vazio)"
+        
     return request
 
 
 def abortar_com_erro(context, nome_rpc: str, request, erro: Exception):
     """escreve no log e encerra a chamada com um status."""
+
     pedido = resumir_request(request)
     if isinstance(erro, ErroRpc):
         log.info("%s %s -> %s: %s", nome_rpc, pedido, erro.codigo.name, erro.mensagem)
         context.abort(erro.codigo, erro.mensagem)
+    
     log.error("%s %s -> erro inesperado", nome_rpc, pedido, exc_info=erro)
     context.abort(grpc.StatusCode.INTERNAL, "Erro interno no servidor.")
  
  
 def registrar_sucesso(nome_rpc: str, request, inicio: float):
-    """Escreve no log que o rpc deu certo e quanto tempo levou."""
+    """escreve no log que o rpc deu certo e quanto tempo levou."""
+
     milissegundos = (time.perf_counter() - inicio) * 1000
+
     log.info("%s %s -> ok (%.0f ms)", nome_rpc, resumir_request(request), milissegundos)
 
 
@@ -195,7 +202,7 @@ class ServidorQuiz(pb_grpc.QuizServicer):
 
         return resposta
 
- 
+    # Rpcs apenas para validação da entrada e tratamento de erros erros.
     def Responder(self, request, context):
         inicio = time.perf_counter()
         try:
@@ -249,10 +256,12 @@ class ServidorQuiz(pb_grpc.QuizServicer):
 
 
     def responder(self, conexao: sqlite3.Connection, jogo_id: int, letra: str) -> pb.ResultadoResposta:
+        # o "BEGIN IMMEDIATE" reserva a trava de escrita no início da transação para evitar condições de corrida
         conexao.execute("BEGIN IMMEDIATE")
         jogo, nivel, atual = self.abrir_pergunta_atual(conexao, jogo_id)
         ordem = jogo["ordem_atual"]
- 
+
+        # alternativa eliminada pelo meio a meio não pode ser escolhida
         linha_meio = conexao.execute(
             "SELECT eliminadas FROM acao WHERE jogo_id = ? AND tipo = 'meio_a_meio' AND pergunta_id = ?",
             (jogo_id, atual["id"]),
@@ -260,11 +269,12 @@ class ServidorQuiz(pb_grpc.QuizServicer):
 
         if linha_meio is not None and letra in linha_meio["eliminadas"].split(","):
             raise ErroRpc(grpc.StatusCode.INVALID_ARGUMENT, "Essa alternativa foi eliminada pelo meio a meio.")
- 
+        
+        # medição do tempo pelo servidor. calcula o tempo da exibição da pergunta até o momento atual
         agora = agora_ms()
         segundos = max(0, agora - atual["exibida_em"]) / 1000
         correta = letra == atual["alt_correta"]
- 
+
         bonus = 0
         pontos = 0
         pontuacao = jogo["pontuacao"]
@@ -272,6 +282,7 @@ class ServidorQuiz(pb_grpc.QuizServicer):
         nova_ordem = ordem
         finalizado_em = None
 
+        # acerto soma pontos base + bônus
         if correta:
             bonus = bonus_maximo(nivel, segundos)
             pontos = PONTOS_BASE[nivel] + bonus
@@ -344,7 +355,8 @@ class ServidorQuiz(pb_grpc.QuizServicer):
  
         agora = agora_ms()
         resultado = pb.ResultadoAjuda(tipo=tipo, ordem=ordem, total=TOTAL_PERGUNTAS, nivel=nivel, pontuacao=jogo["pontuacao"])
- 
+
+        # sorteio do meio a meio
         if tipo == pb.MEIO_A_MEIO:
             erradas = []
             for letra in ["A", "B", "C", "D"]:
@@ -358,7 +370,8 @@ class ServidorQuiz(pb_grpc.QuizServicer):
             )
             conexao.execute("UPDATE jogo SET usou_meio = 1 WHERE id = ?", (jogo_id,))
             resultado.eliminadas.extend(sorteadas)
- 
+
+        # pulo
         elif tipo == pb.PULO:
             nova = conexao.execute(SQL_SORTEAR, (NIVEL_PARA_BANCO[nivel], jogo_id)).fetchone()
             if nova is None:
@@ -375,7 +388,8 @@ class ServidorQuiz(pb_grpc.QuizServicer):
             )
             conexao.execute("UPDATE jogo SET usou_pulo = 1 WHERE id = ?", (jogo_id,))
             resultado.enunciado_pulado = atual["enunciado"]
- 
+
+        # passe livre
         else:
             pontos = PONTOS_BASE[nivel]
             pontuacao = jogo["pontuacao"] + pontos
@@ -402,7 +416,8 @@ class ServidorQuiz(pb_grpc.QuizServicer):
         """Lê a partida e, se a posição atual ainda não tem uma pergunta, sorteia."""
         if jogo_id <= 0:
             raise ErroRpc(grpc.StatusCode.NOT_FOUND, "Informe o id da partida.")
- 
+
+        # trava de escrita antes de ler, evitando que dois servidores sorteiem duas perguntas diferentes para a mesma posição
         conexao.execute("BEGIN IMMEDIATE")
         jogo = conexao.execute(SQL_JOGO, (jogo_id,)).fetchone()
         if jogo is None:
