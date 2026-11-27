@@ -12,7 +12,7 @@ Quiz online no estilo "Show do Milhão" com o tema **Bring Me the Horizon**. Tra
 | Banco de dados com as tabelas | `banco/schema.sql`, `banco/perguntas.sql`, `banco/criar_banco.py` |
 | Comunicação cliente x balanceador | gRPC, contrato em `proto/quiz.proto` |
 
-O cliente já tem também as telas de ranking, fim de jogo, vencedor e ajudas. Os rpcs `Responder` e `UsarAjuda` ainda não estão implementados (respondem `UNIMPLEMENTED`) no servidor.
+O cliente tem as telas de ranking, pergunta, fim de jogo, vencedor e ajudas, e o servidor implementa os 5 rpcs (`ListarRanking`, `IniciarPartida`, `ObterEstado`, `Responder` e `UsarAjuda`).
 
 ## Versão da linguagem e bibliotecas
 
